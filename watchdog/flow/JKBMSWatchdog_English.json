@@ -1,0 +1,653 @@
+[
+    {
+        "id": "tab_main",
+        "type": "tab",
+        "label": "JK BMS Watchdog v6",
+        "disabled": false,
+        "info": "# JK BMS Watchdog v6\n\nWatchdog for Victron Venus OS that detects the loss of CAN heartbeats\nfrom one or more JK-BMS units and automatically brings the system\ninto a safe state.\n\n## How it works\n\n`com.victronenergy.battery/512/System/NrOfModulesOnline` is read continuously.\nIf this value persistently drops below the learned baseline (number of\nlast known active BMS), a fault is triggered:\n\n- Alarm `/Alarms/InternalFailure = 1` (visible in Venus GUI)\n- DVCC `MaxChargeCurrent = 0` (charging stopped)\n- ESS `MaxDischargePower = 0` (discharging stopped) —\n  BUT only when the system is running grid-connected.\n\n## Safety on off-grid systems\n\nThe off-grid detection reads `/Ac/ActiveIn/Source` and suppresses\nthe ESS intervention in island mode (Source = 240 = Inverting).\nThis keeps the inverter active and loads powered.\n\n## Robustness\n\nAll state transitions (Fault, Clear, Off-Grid) pass through a\nconfirmation window so that brief CAN or D-Bus dropouts do not\ncause false triggers.\n\nValues configured before the fault (CCL and MaxDischargePower)\nare saved and restored on clear — an existing limit (e.g. 12000 W ESS)\nis not lost.\n\n## Configuration\n\nAll time constants are defined in the `Config Init` function node.\nThe Reset inject (bottom left) manually resets the baseline.\n",
+        "env": []
+    },
+    {
+        "id": "group_config",
+        "type": "group",
+        "z": "tab_main",
+        "name": "Configuration",
+        "style": {
+            "label": true,
+            "color": "#3f3f3f",
+            "fill": "#fdf6e3",
+            "fill-opacity": "0.4"
+        },
+        "nodes": [
+            "config_init",
+            "config_trigger",
+            "comment_config"
+        ],
+        "x": 24,
+        "y": 9,
+        "w": 522,
+        "h": 132
+    },
+    {
+        "id": "group_inputs",
+        "type": "group",
+        "z": "tab_main",
+        "name": "Inputs",
+        "style": {
+            "label": true,
+            "color": "#3f3f3f",
+            "fill": "#e3f2fd",
+            "fill-opacity": "0.4"
+        },
+        "nodes": [
+            "in_modules",
+            "in_source",
+            "in_ccl",
+            "in_ess",
+            "comment_inputs"
+        ],
+        "x": 24,
+        "y": 189,
+        "w": 282,
+        "h": 312
+    },
+    {
+        "id": "group_logic",
+        "type": "group",
+        "z": "tab_main",
+        "name": "Logic",
+        "style": {
+            "label": true,
+            "color": "#3f3f3f",
+            "fill": "#e8f5e9",
+            "fill-opacity": "0.4"
+        },
+        "nodes": [
+            "fn_watchdog",
+            "fn_offgrid",
+            "fn_ccl_tracker",
+            "fn_ess_tracker",
+            "fn_dispatcher",
+            "comment_logic"
+        ],
+        "x": 344,
+        "y": 189,
+        "w": 502,
+        "h": 312
+    },
+    {
+        "id": "group_outputs",
+        "type": "group",
+        "z": "tab_main",
+        "name": "Outputs",
+        "style": {
+            "label": true,
+            "color": "#3f3f3f",
+            "fill": "#fce4ec",
+            "fill-opacity": "0.4"
+        },
+        "nodes": [
+            "out_alarm",
+            "out_dvcc",
+            "out_ess",
+            "debug_watchdog",
+            "comment_outputs"
+        ],
+        "x": 884,
+        "y": 189,
+        "w": 292,
+        "h": 312
+    },
+    {
+        "id": "group_manual",
+        "type": "group",
+        "z": "tab_main",
+        "name": "Manual Control",
+        "style": {
+            "label": true,
+            "color": "#3f3f3f",
+            "fill": "#f3e5f5",
+            "fill-opacity": "0.4"
+        },
+        "nodes": [
+            "inject_reset",
+            "fn_reset",
+            "comment_reset"
+        ],
+        "x": 34,
+        "y": 549,
+        "w": 472,
+        "h": 139.5
+    },
+    {
+        "id": "comment_config",
+        "type": "comment",
+        "z": "tab_main",
+        "g": "group_config",
+        "name": "Central Tuning Parameters (all times in ms)",
+        "info": "Beim Flow-Start (oder per Inject 'Apply Config') werden die hier\ndefinierten Konstanten in den globalen Context geschrieben und\nvon allen Logic-Functions ausgelesen.\n\nDamit du die Schwellwerte ändern kannst, ohne jede Function einzeln\nzu öffnen.",
+        "x": 270,
+        "y": 50,
+        "wires": []
+    },
+    {
+        "id": "config_trigger",
+        "type": "inject",
+        "z": "tab_main",
+        "g": "group_config",
+        "name": "Apply Config (auto on deploy)",
+        "props": [
+            {
+                "p": "payload"
+            }
+        ],
+        "repeat": "",
+        "crontab": "",
+        "once": true,
+        "onceDelay": "1",
+        "topic": "",
+        "payload": "",
+        "payloadType": "date",
+        "x": 200,
+        "y": 100,
+        "wires": [
+            [
+                "config_init"
+            ]
+        ]
+    },
+    {
+        "id": "config_init",
+        "type": "function",
+        "z": "tab_main",
+        "g": "group_config",
+        "name": "Config Init",
+        "func": "// ============================================================\n// Central configuration — all time constants in one place.\n// ============================================================\n// Executed automatically once on deploy (Inject 'once')\n// and writes the constants to global context where they\n// are read by all logic function nodes.\n// ============================================================\n\nconst CONFIG = {\n    // BMS Watchdog\n    FAULT_CONFIRM_MS:   30000,  // 30 s: fault must persist continuously\n    CLEAR_CONFIRM_MS:   15000,  // 15 s: clear must persist continuously\n\n    // Off-Grid Detection\n    OFFGRID_CONFIRM_MS: 30000,  // 30 s: off-grid must persist continuously\n                                // (return to on-grid is accepted immediately)\n\n    // D-Bus service values for /Ac/ActiveIn/Source\n    SOURCE_NOT_AVAILABLE: 0,\n    SOURCE_GRID:          1,\n    SOURCE_GENERATOR:     2,\n    SOURCE_SHORE:         3,\n    SOURCE_INVERTING:     240\n};\n\nglobal.set(\"BMS_WATCHDOG_CONFIG\", CONFIG);\n\nnode.status({\n    fill: \"green\",\n    shape: \"dot\",\n    text: `loaded @ ${new Date().toLocaleTimeString()}`\n});\n\nreturn null;\n",
+        "outputs": 1,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 460,
+        "y": 100,
+        "wires": [
+            []
+        ]
+    },
+    {
+        "id": "comment_inputs",
+        "type": "comment",
+        "z": "tab_main",
+        "g": "group_inputs",
+        "name": "D-Bus Input Values",
+        "info": "Vier Eingänge:\n\n1. NrOfModulesOnline - Zahl der aktiven BMS\n2. ActiveIn/Source   - Versorgungsquelle (Grid/Gen/Shore/Inverting)\n3. MaxChargeCurrent  - aktueller CCL-Wert (für Snapshot)\n4. MaxDischargePower - aktueller ESS-Limit (für Snapshot)",
+        "x": 150,
+        "y": 230,
+        "wires": []
+    },
+    {
+        "id": "in_modules",
+        "type": "victron-input-custom",
+        "z": "tab_main",
+        "g": "group_inputs",
+        "service": "com.victronenergy.battery/512",
+        "path": "/System/NrOfModulesOnline",
+        "serviceObj": {
+            "service": "com.victronenergy.battery/512",
+            "name": "JK-BMS (512)"
+        },
+        "pathObj": {
+            "path": "/System/NrOfModulesOnline",
+            "name": "/System/NrOfModulesOnline",
+            "type": "number",
+            "value": 3
+        },
+        "name": "NrOfModulesOnline",
+        "onlyChanges": true,
+        "roundValues": "no",
+        "rateLimit": 0,
+        "outputs": 1,
+        "conditionalMode": false,
+        "outputTrue": "true",
+        "outputFalse": "false",
+        "debounce": "2000",
+        "x": 190,
+        "y": 280,
+        "wires": [
+            [
+                "fn_watchdog"
+            ]
+        ]
+    },
+    {
+        "id": "in_source",
+        "type": "victron-input-custom",
+        "z": "tab_main",
+        "g": "group_inputs",
+        "service": "com.victronenergy.system/0",
+        "path": "/Ac/ActiveIn/Source",
+        "serviceObj": {
+            "service": "com.victronenergy.system/0",
+            "name": "com.victronenergy.system (0)"
+        },
+        "pathObj": {
+            "path": "/Ac/ActiveIn/Source",
+            "name": "/Ac/ActiveIn/Source",
+            "type": "number",
+            "value": 1
+        },
+        "name": "ActiveIn/Source",
+        "onlyChanges": true,
+        "roundValues": "no",
+        "rateLimit": 0,
+        "outputs": 1,
+        "conditionalMode": false,
+        "outputTrue": "true",
+        "outputFalse": "false",
+        "debounce": "0",
+        "x": 180,
+        "y": 340,
+        "wires": [
+            [
+                "fn_offgrid"
+            ]
+        ]
+    },
+    {
+        "id": "in_ccl",
+        "type": "victron-input-custom",
+        "z": "tab_main",
+        "g": "group_inputs",
+        "service": "com.victronenergy.settings",
+        "path": "/Settings/SystemSetup/MaxChargeCurrent",
+        "serviceObj": {
+            "service": "com.victronenergy.settings",
+            "name": "com.victronenergy.settings"
+        },
+        "pathObj": {
+            "path": "/Settings/SystemSetup/MaxChargeCurrent",
+            "name": "/Settings/SystemSetup/MaxChargeCurrent",
+            "type": "number",
+            "value": 150
+        },
+        "name": "MaxChargeCurrent",
+        "onlyChanges": true,
+        "roundValues": "no",
+        "rateLimit": 0,
+        "outputs": 1,
+        "conditionalMode": false,
+        "outputTrue": "true",
+        "outputFalse": "false",
+        "debounce": "0",
+        "x": 180,
+        "y": 400,
+        "wires": [
+            [
+                "fn_ccl_tracker"
+            ]
+        ]
+    },
+    {
+        "id": "in_ess",
+        "type": "victron-input-custom",
+        "z": "tab_main",
+        "g": "group_inputs",
+        "service": "com.victronenergy.settings",
+        "path": "/Settings/CGwacs/MaxDischargePower",
+        "serviceObj": {
+            "service": "com.victronenergy.settings",
+            "name": "com.victronenergy.settings"
+        },
+        "pathObj": {
+            "path": "/Settings/CGwacs/MaxDischargePower",
+            "name": "/Settings/CGwacs/MaxDischargePower",
+            "type": "number",
+            "value": 12000
+        },
+        "name": "MaxDischargePower",
+        "onlyChanges": true,
+        "roundValues": "no",
+        "rateLimit": 0,
+        "outputs": 1,
+        "conditionalMode": false,
+        "outputTrue": "true",
+        "outputFalse": "false",
+        "debounce": "0",
+        "x": 190,
+        "y": 460,
+        "wires": [
+            [
+                "fn_ess_tracker"
+            ]
+        ]
+    },
+    {
+        "id": "comment_logic",
+        "type": "comment",
+        "z": "tab_main",
+        "g": "group_logic",
+        "name": "Logic Layer",
+        "info": "Fünf Functions:\n\n- BMS Watchdog: erkennt Fault/Clear mit Confirmation-Window\n- Off-Grid Detection: erkennt Inselbetrieb mit Confirmation-Window\n- CCL Tracker / ESS Tracker: speichern aktuelle Sollwerte\n- Reaction Dispatcher: setzt die Outputs (Alarm/CCL/ESS)",
+        "x": 440,
+        "y": 230,
+        "wires": []
+    },
+    {
+        "id": "fn_watchdog",
+        "type": "function",
+        "z": "tab_main",
+        "g": "group_logic",
+        "name": "BMS Watchdog",
+        "func": "// ============================================================\n//   BMS Watchdog\n// ------------------------------------------------------------\n//   Detects the loss of one or more BMS units based on\n//   NrOfModulesOnline. Learns the number of online BMS as\n//   baseline (auto-increase on rise) and triggers a fault when\n//   the value drops below baseline for at least FAULT_CONFIRM_MS —\n//   Recovery works analogously with CLEAR_CONFIRM_MS.\n//\n//   Output:  msg.payload = { modules_online, baseline,\n//                            fault, fault_triggered,\n//                            fault_cleared }\n//   Sends only on state changes (fault_triggered or\n//   fault_cleared = true), otherwise return null.\n// ============================================================\n\nconst CFG = global.get(\"BMS_WATCHDOG_CONFIG\");\nif (!CFG) {\n    node.status({ fill: \"red\", shape: \"ring\", text: \"config missing\" });\n    return null;\n}\n\nconst modules_online = msg.payload;\n\n// --- 1) Input validation -----------------------------------------\nif (modules_online === null || modules_online === undefined) return null;\nif (typeof modules_online !== \"number\" || isNaN(modules_online)) return null;\nif (modules_online === 0) return null;   // CAN not yet ready\n\nflow.set(\"last_modules_online\", modules_online);\n\n// --- 2) Load state -----------------------------------------------\nlet baseline             = flow.get(\"bms_baseline\");\nlet fault                = flow.get(\"bms_fault_active\") || false;\nlet pending_fault_since  = flow.get(\"bms_pending_fault_since\");\nlet pending_clear_since  = flow.get(\"bms_pending_clear_since\");\nconst now = Date.now();\n\n// --- 3) Baseline initialisation ----------------------------------\nif (baseline === undefined || baseline === null) {\n    flow.set(\"bms_baseline\", modules_online);\n    node.status({ fill: \"green\", shape: \"dot\",\n        text: `init baseline=${modules_online}` });\n    return null;\n}\n\n// Auto-increase: raise baseline if more BMS are online than before\nif (modules_online > baseline) {\n    baseline = modules_online;\n    flow.set(\"bms_baseline\", baseline);\n}\n\n// --- 4) Fault confirmation (only when no fault currently active) -\nif (!fault) {\n    if (modules_online < baseline) {\n        if (!pending_fault_since) {\n            pending_fault_since = now;\n            flow.set(\"bms_pending_fault_since\", pending_fault_since);\n        }\n        const elapsed = now - pending_fault_since;\n\n        if (elapsed >= CFG.FAULT_CONFIRM_MS) {\n            flow.set(\"bms_fault_active\", true);\n            flow.set(\"bms_pending_fault_since\", null);\n            node.status({ fill: \"red\", shape: \"ring\",\n                text: `FAULT ${modules_online}/${baseline}` });\n            msg.payload = {\n                modules_online, baseline,\n                fault: true,\n                fault_triggered: true,\n                fault_cleared: false\n            };\n            return msg;\n        }\n\n        node.status({ fill: \"yellow\", shape: \"ring\",\n            text: `pending fault ${Math.round(elapsed / 1000)}s` +\n                  ` (${modules_online}/${baseline})` });\n        return null;\n    }\n\n    // back to OK -> reset pending, no state change\n    if (pending_fault_since) flow.set(\"bms_pending_fault_since\", null);\n    node.status({ fill: \"green\", shape: \"dot\",\n        text: `OK ${modules_online}/${baseline}` });\n    return null;\n}\n\n// --- 5) Clear confirmation (only when fault is currently active) -\nif (fault) {\n    if (modules_online === baseline) {\n        if (!pending_clear_since) {\n            pending_clear_since = now;\n            flow.set(\"bms_pending_clear_since\", pending_clear_since);\n        }\n        const elapsed = now - pending_clear_since;\n\n        if (elapsed >= CFG.CLEAR_CONFIRM_MS) {\n            flow.set(\"bms_fault_active\", false);\n            flow.set(\"bms_pending_clear_since\", null);\n            node.status({ fill: \"green\", shape: \"dot\",\n                text: `cleared ${modules_online}/${baseline}` });\n            msg.payload = {\n                modules_online, baseline,\n                fault: false,\n                fault_triggered: false,\n                fault_cleared: true\n            };\n            return msg;\n        }\n\n        node.status({ fill: \"yellow\", shape: \"dot\",\n            text: `pending clear ${Math.round(elapsed / 1000)}s` });\n        return null;\n    }\n\n    // Not fully recovered yet\n    if (pending_clear_since) flow.set(\"bms_pending_clear_since\", null);\n    node.status({ fill: \"red\", shape: \"ring\",\n        text: `FAULT ${modules_online}/${baseline}` });\n    return null;\n}\n",
+        "outputs": 1,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 480,
+        "y": 280,
+        "wires": [
+            [
+                "fn_dispatcher",
+                "debug_watchdog"
+            ]
+        ]
+    },
+    {
+        "id": "fn_offgrid",
+        "type": "function",
+        "z": "tab_main",
+        "g": "group_logic",
+        "name": "Off-Grid Detection",
+        "func": "// ============================================================\n//   Off-Grid Detection\n// ------------------------------------------------------------\n//   Reads /Ac/ActiveIn/Source and determines whether the system\n//   is currently grid-connected (Grid/Generator/Shore) or\n//   running in island mode (Inverting).\n//\n//   - Switch to off-grid: only confirmed after OFFGRID_CONFIRM_MS\n//   - Switch to on-grid:   accepted immediately (safety)\n//\n//   Ergebnis: flow.is_offgrid = true|false\n//   Read by the Reaction Dispatcher to decide\n//   whether the ESS path is engaged during a fault.\n// ============================================================\n\nconst CFG = global.get(\"BMS_WATCHDOG_CONFIG\");\nif (!CFG) {\n    node.status({ fill: \"red\", shape: \"ring\", text: \"config missing\" });\n    return null;\n}\n\nconst src = msg.payload;\n\n// --- 1) Input validation -----------------------------------------\nif (src === null || src === undefined) return null;\nif (typeof src !== \"number\" || isNaN(src)) return null;\nif (src === CFG.SOURCE_NOT_AVAILABLE) return null;   // value 0: unknown\n\n// --- 2) Load state -----------------------------------------------\nconst now = Date.now();\nlet pending_since = flow.get(\"pending_offgrid_since\");\nlet is_offgrid    = flow.get(\"is_offgrid\");\n\n// Default init: on-grid (safe — ESS path is written when in doubt)\nif (is_offgrid === undefined || is_offgrid === null) {\n    is_offgrid = false;\n    flow.set(\"is_offgrid\", false);\n}\n\n// --- 3) Evaluate current source value ----------------------------\nif (src === CFG.SOURCE_INVERTING) {\n    // Island mode detected — start confirmation timer\n    if (!is_offgrid) {\n        if (!pending_since) {\n            pending_since = now;\n            flow.set(\"pending_offgrid_since\", pending_since);\n        }\n        const elapsed = now - pending_since;\n\n        if (elapsed >= CFG.OFFGRID_CONFIRM_MS) {\n            flow.set(\"is_offgrid\", true);\n            flow.set(\"pending_offgrid_since\", null);\n            node.status({ fill: \"yellow\", shape: \"dot\",\n                text: `OFF-GRID confirmed` });\n        } else {\n            node.status({ fill: \"yellow\", shape: \"ring\",\n                text: `pending off-grid ${Math.round(elapsed / 1000)}s` });\n        }\n    } else {\n        node.status({ fill: \"yellow\", shape: \"dot\", text: `OFF-GRID` });\n    }\n    return null;\n}\n\n// --- 4) On-Grid (Grid / Generator / Shore) -----------------------\n// Immediate acceptance — no delay on return to on-grid.\nif (pending_since) flow.set(\"pending_offgrid_since\", null);\n\nlet label;\nswitch (src) {\n    case CFG.SOURCE_GRID:      label = \"Grid\"; break;\n    case CFG.SOURCE_GENERATOR: label = \"Generator\"; break;\n    case CFG.SOURCE_SHORE:     label = \"Shore\"; break;\n    default:                   label = `src=${src}`;\n}\n\nif (is_offgrid) {\n    flow.set(\"is_offgrid\", false);\n    node.status({ fill: \"green\", shape: \"dot\", text: `ON-GRID restored (${label})` });\n} else {\n    node.status({ fill: \"green\", shape: \"dot\", text: `ON-GRID (${label})` });\n}\n\nreturn null;\n",
+        "outputs": 1,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 500,
+        "y": 340,
+        "wires": [
+            []
+        ]
+    },
+    {
+        "id": "fn_ccl_tracker",
+        "type": "function",
+        "z": "tab_main",
+        "g": "group_logic",
+        "name": "CCL Tracker",
+        "func": "// ============================================================\n//   CCL Tracker (Snapshot)\n// ------------------------------------------------------------\n//   Saves the current value of MaxChargeCurrent\n//   in flow.ccl_saved — but ONLY while no fault is active.\n//   During a fault the real value is 0 and must\n//   not be overwritten.\n//\n//   Used by the Reaction Dispatcher on fault-clear / reset\n//   to restore the previous setpoint.\n// ============================================================\n\nconst val   = msg.payload;\nconst fault = flow.get(\"bms_fault_active\") || false;\n\nif (typeof val !== \"number\" || isNaN(val)) return null;\n\nif (fault) {\n    node.status({ fill: \"yellow\", shape: \"ring\",\n        text: `fault active, read=${val} ignored` });\n    return null;\n}\n\nflow.set(\"ccl_saved\", val);\nnode.status({ fill: \"grey\", shape: \"dot\", text: `saved=${val}` });\nreturn null;\n",
+        "outputs": 1,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 480,
+        "y": 400,
+        "wires": [
+            []
+        ]
+    },
+    {
+        "id": "fn_ess_tracker",
+        "type": "function",
+        "z": "tab_main",
+        "g": "group_logic",
+        "name": "ESS Tracker",
+        "func": "// ============================================================\n//   ESS Tracker (Snapshot)\n// ------------------------------------------------------------\n//   Saves the current value of MaxDischargePower\n//   in flow.ess_saved — but ONLY while no fault is active.\n//   During a fault the real value is 0 and must\n//   not be overwritten.\n//\n//   Used by the Reaction Dispatcher on fault-clear / reset\n//   to restore the previous setpoint.\n// ============================================================\n\nconst val   = msg.payload;\nconst fault = flow.get(\"bms_fault_active\") || false;\n\nif (typeof val !== \"number\" || isNaN(val)) return null;\n\nif (fault) {\n    node.status({ fill: \"yellow\", shape: \"ring\",\n        text: `fault active, read=${val} ignored` });\n    return null;\n}\n\nflow.set(\"ess_saved\", val);\nnode.status({ fill: \"grey\", shape: \"dot\", text: `saved=${val}` });\nreturn null;\n",
+        "outputs": 1,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 480,
+        "y": 460,
+        "wires": [
+            []
+        ]
+    },
+    {
+        "id": "fn_dispatcher",
+        "type": "function",
+        "z": "tab_main",
+        "g": "group_logic",
+        "name": "Reaction Dispatcher",
+        "func": "// ============================================================\n//   Reaction Dispatcher\n// ------------------------------------------------------------\n//   Triggered by the Watchdog on fault_triggered or fault_cleared.\n//   Sets the three outputs:\n//\n//     Output 1: Alarm           (0|1)\n//     Output 2: CCL             (0=stop | <saved value>)\n//     Output 3: ESS             (0=stop | <saved value>)\n//\n//   ESS safety rule:\n//   ----------------\n//   In off-grid state the ESS path is NOT written,\n//   so the inverter stays active in island mode.\n//   Otherwise the watchdog would cut the only power supply\n//   to the loads.\n//\n//   On clear, ESS is only restored if it was actually\n//   stopped during the fault — avoids unnecessary\n//   D-Bus writes on off-grid systems.\n// ============================================================\n\nconst s = msg.payload;\nconst is_offgrid = flow.get(\"is_offgrid\") || false;\n\nlet out_alarm = null;\nlet out_dvcc  = null;\nlet out_ess   = null;\n\n// --- Fault: freeze system ----------------------------------------\nif (s.fault_triggered) {\n    out_alarm = { payload: 1 };\n    out_dvcc  = { payload: 0 };\n\n    if (!is_offgrid) {\n        out_ess = { payload: 0 };\n        flow.set(\"ess_stopped_in_fault\", true);\n        const ccl_saved = flow.get(\"ccl_saved\");\n        const ess_saved = flow.get(\"ess_saved\");\n        node.status({ fill: \"red\", shape: \"dot\",\n            text: `FAULT on-grid - saved CCL=${ccl_saved}, ESS=${ess_saved}` });\n    } else {\n        flow.set(\"ess_stopped_in_fault\", false);\n        const ccl_saved = flow.get(\"ccl_saved\");\n        node.status({ fill: \"red\", shape: \"dot\",\n            text: `FAULT off-grid - saved CCL=${ccl_saved}, ESS skipped` });\n    }\n}\n\n// --- Clear: restore original values ------------------------------\nif (s.fault_cleared) {\n    let ccl_saved = flow.get(\"ccl_saved\");\n    let ess_saved = flow.get(\"ess_saved\");\n    const ess_was_stopped = flow.get(\"ess_stopped_in_fault\") || false;\n\n    if (ccl_saved === undefined || ccl_saved === null) ccl_saved = -1;\n    if (ess_saved === undefined || ess_saved === null) ess_saved = -1;\n\n    out_alarm = { payload: 0 };\n    out_dvcc  = { payload: ccl_saved };\n\n    if (ess_was_stopped) {\n        out_ess = { payload: ess_saved };\n        node.status({ fill: \"green\", shape: \"dot\",\n            text: `restored CCL=${ccl_saved}, ESS=${ess_saved}` });\n    } else {\n        node.status({ fill: \"green\", shape: \"dot\",\n            text: `restored CCL=${ccl_saved}, ESS unchanged` });\n    }\n\n    flow.set(\"ess_stopped_in_fault\", false);\n}\n\nreturn [out_alarm, out_dvcc, out_ess];\n",
+        "outputs": 3,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 720,
+        "y": 280,
+        "wires": [
+            [
+                "out_alarm"
+            ],
+            [
+                "out_dvcc"
+            ],
+            [
+                "out_ess"
+            ]
+        ]
+    },
+    {
+        "id": "comment_outputs",
+        "type": "comment",
+        "z": "tab_main",
+        "g": "group_outputs",
+        "name": "D-Bus Outputs",
+        "info": "Drei Schreibziele:\n\n1. /Alarms/InternalFailure am BMS-Service (0|1)\n2. /Settings/SystemSetup/MaxChargeCurrent     (-1 = release, 0 = stop, sonst Sollwert)\n3. /Settings/CGwacs/MaxDischargePower         (-1 = release, 0 = stop, sonst Sollwert)\n\nPlus ein optionaler Debug-Node am Watchdog-Output, der per\n'active' im Editor an-/abschaltbar ist.",
+        "x": 990,
+        "y": 230,
+        "wires": []
+    },
+    {
+        "id": "debug_watchdog",
+        "type": "debug",
+        "z": "tab_main",
+        "g": "group_outputs",
+        "name": "Watchdog out (Debug)",
+        "active": false,
+        "tosidebar": true,
+        "console": false,
+        "tostatus": false,
+        "complete": "payload",
+        "statusVal": "",
+        "statusType": "auto",
+        "x": 1010,
+        "y": 280,
+        "wires": []
+    },
+    {
+        "id": "out_alarm",
+        "type": "victron-output-custom",
+        "z": "tab_main",
+        "g": "group_outputs",
+        "service": "com.victronenergy.battery/512",
+        "path": "/Alarms/InternalFailure",
+        "serviceObj": {
+            "service": "com.victronenergy.battery/512",
+            "name": "JK-BMS (512)"
+        },
+        "pathObj": {
+            "path": "/Alarms/InternalFailure",
+            "name": "/Alarms/InternalFailure",
+            "type": "number",
+            "value": 0
+        },
+        "name": "Alarm",
+        "onlyChanges": false,
+        "roundValues": "no",
+        "rateLimit": 0,
+        "outputs": 0,
+        "conditionalMode": false,
+        "condition1Operator": ">",
+        "condition2Enabled": false,
+        "condition2Service": "",
+        "condition2Path": "",
+        "condition2Operator": ">",
+        "logicOperator": "AND",
+        "outputTrue": "true",
+        "outputFalse": "false",
+        "outputOnChange": false,
+        "debounce": 2000,
+        "x": 990,
+        "y": 340,
+        "wires": []
+    },
+    {
+        "id": "out_dvcc",
+        "type": "victron-output-custom",
+        "z": "tab_main",
+        "g": "group_outputs",
+        "service": "com.victronenergy.settings",
+        "path": "/Settings/SystemSetup/MaxChargeCurrent",
+        "serviceObj": {
+            "service": "com.victronenergy.settings",
+            "name": "com.victronenergy.settings"
+        },
+        "pathObj": {
+            "path": "/Settings/SystemSetup/MaxChargeCurrent",
+            "name": "/Settings/SystemSetup/MaxChargeCurrent",
+            "type": "number",
+            "value": 150
+        },
+        "name": "DVCC MaxChargeCurrent",
+        "onlyChanges": false,
+        "roundValues": "no",
+        "rateLimit": 0,
+        "outputs": 0,
+        "conditionalMode": false,
+        "condition1Operator": ">",
+        "condition2Enabled": false,
+        "condition2Service": "",
+        "condition2Path": "",
+        "condition2Operator": ">",
+        "logicOperator": "AND",
+        "outputTrue": "true",
+        "outputFalse": "false",
+        "outputOnChange": false,
+        "debounce": 2000,
+        "x": 1040,
+        "y": 400,
+        "wires": []
+    },
+    {
+        "id": "out_ess",
+        "type": "victron-output-custom",
+        "z": "tab_main",
+        "g": "group_outputs",
+        "service": "com.victronenergy.settings",
+        "path": "/Settings/CGwacs/MaxDischargePower",
+        "serviceObj": {
+            "service": "com.victronenergy.settings",
+            "name": "com.victronenergy.settings"
+        },
+        "pathObj": {
+            "path": "/Settings/CGwacs/MaxDischargePower",
+            "name": "/Settings/CGwacs/MaxDischargePower",
+            "type": "number",
+            "value": 12000
+        },
+        "name": "ESS MaxDischargePower",
+        "onlyChanges": false,
+        "roundValues": "no",
+        "rateLimit": 0,
+        "outputs": 0,
+        "conditionalMode": false,
+        "condition1Operator": ">",
+        "condition2Enabled": false,
+        "condition2Service": "",
+        "condition2Path": "",
+        "condition2Operator": ">",
+        "logicOperator": "AND",
+        "outputTrue": "true",
+        "outputFalse": "false",
+        "outputOnChange": false,
+        "debounce": 2000,
+        "x": 1040,
+        "y": 460,
+        "wires": []
+    },
+    {
+        "id": "comment_reset",
+        "type": "comment",
+        "z": "tab_main",
+        "g": "group_manual",
+        "name": "Manual Watchdog Reset",
+        "info": "Vor dem Reset prüfen, dass die gewünschte Anzahl BMS tatsächlich\nonline ist - die aktuell gelesene Anzahl wird als neue Baseline\ngesetzt.\n\nZusätzlich werden:\n- alle Pending-Timer (Fault / Clear) gelöscht\n- der Alarm zurückgesetzt\n- CCL und ggf. ESS auf die gespeicherten Sollwerte zurückgesetzt\n  (ESS nur wenn beim letzten Fault auch wirklich gestoppt)",
+        "x": 220,
+        "y": 590,
+        "wires": []
+    },
+    {
+        "id": "inject_reset",
+        "type": "inject",
+        "z": "tab_main",
+        "g": "group_manual",
+        "name": "Reset",
+        "props": [
+            {
+                "p": "payload"
+            }
+        ],
+        "repeat": "",
+        "crontab": "",
+        "once": false,
+        "onceDelay": 0.1,
+        "topic": "reset",
+        "payload": "true",
+        "payloadType": "bool",
+        "x": 130,
+        "y": 640,
+        "wires": [
+            [
+                "fn_reset"
+            ]
+        ]
+    },
+    {
+        "id": "fn_reset",
+        "type": "function",
+        "z": "tab_main",
+        "g": "group_manual",
+        "name": "Reset Handler",
+        "func": "// ============================================================\n//   Reset Handler\n// ------------------------------------------------------------\n//   Manual watchdog reset:\n//   - Set baseline to currently observed BMS count\n//   - Clear fault flag and all pending timers\n//   - Reset alarm\n//   - CCL to saved original value\n//   - ESS only restored if it was actually stopped during\n//     the last fault (avoids unnecessary\n//     D-Bus writes on off-grid systems)\n// ============================================================\n\nconst current         = flow.get(\"last_modules_online\") || 0;\nconst ess_was_stopped = flow.get(\"ess_stopped_in_fault\") || false;\n\n// Reset baseline and watchdog state\nif (current > 0) flow.set(\"bms_baseline\", current);\nflow.set(\"bms_fault_active\", false);\nflow.set(\"bms_pending_fault_since\", null);\nflow.set(\"bms_pending_clear_since\", null);\n\n// Get saved setpoints (fallback: -1 = release)\nlet ccl_saved = flow.get(\"ccl_saved\");\nlet ess_saved = flow.get(\"ess_saved\");\nif (ccl_saved === undefined || ccl_saved === null) ccl_saved = -1;\nif (ess_saved === undefined || ess_saved === null) ess_saved = -1;\n\n// Assemble outputs\nconst out_alarm = { payload: 0 };\nconst out_dvcc  = { payload: ccl_saved };\nconst out_ess   = ess_was_stopped ? { payload: ess_saved } : null;\n\nflow.set(\"ess_stopped_in_fault\", false);\n\nnode.status({\n    fill: \"blue\",\n    shape: \"dot\",\n    text: `reset baseline=${current}, CCL=${ccl_saved}` +\n          (ess_was_stopped ? `, ESS=${ess_saved}` : \", ESS skipped\")\n});\n\nreturn [out_alarm, out_dvcc, out_ess];\n",
+        "outputs": 3,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 400,
+        "y": 640,
+        "wires": [
+            [
+                "out_alarm"
+            ],
+            [
+                "out_dvcc"
+            ],
+            [
+                "out_ess"
+            ]
+        ]
+    },
+    {
+        "id": "9d4438a821da81ab",
+        "type": "global-config",
+        "env": [],
+        "modules": {
+            "@victronenergy/node-red-contrib-victron": "1.6.64"
+        }
+    }
+]
